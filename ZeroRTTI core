@@ -1,0 +1,116 @@
+// ===========================================
+// Full C++ No-Virtual Core + Registry Project
+// Boundary + Core + Channel + Benchmark
+// ===========================================
+
+#include <cstdint>
+#include <iostream>
+#include <chrono>
+
+// ================================
+// Boundary Layer
+// ================================
+
+enum class StorageKind : uint8_t { Nvme = 0, Max };
+
+struct Buffer { void* data; };
+
+struct StoragePort {
+    virtual ~StoragePort() = default;
+    virtual StorageKind kind() const noexcept = 0;
+    virtual void read(int block, Buffer&) = 0; // slow path
+};
+
+struct NvmeStorage final : StoragePort {
+    StorageKind kind() const noexcept override { return StorageKind::Nvme; }
+    void read(int, Buffer&) override {}   // slow path
+    void fast_read() {}                   // hot path (NO virtual)
+};
+
+// ================================
+// Core Dispatch Table (NO RTTI)
+// ================================
+
+using CoreFn = void(*)(void*);
+
+struct DispatchTable {
+    CoreFn table[static_cast<size_t>(StorageKind::Max)]{};
+};
+
+DispatchTable& core_dispatch_table() {
+    static DispatchTable dt{};
+    return dt;
+}
+
+void register_core_handlers() {
+    core_dispatch_table().table[static_cast<size_t>(StorageKind::Nvme)] =
+        [](void* impl) {
+            static_cast<NvmeStorage*>(impl)->fast_read();
+        };
+}
+
+// ================================
+// Channel Layer (ONE virtual call)
+// ================================
+
+inline void run(StoragePort& port) noexcept {
+    StorageKind k = port.kind();   // only virtual call
+    auto fn = core_dispatch_table().table[static_cast<size_t>(k)];
+    fn(&port);                     // static dispatch
+}
+
+// ================================
+// Switch-based Core (comparison)
+// ================================
+
+inline void run_switch(StoragePort& port) noexcept {
+    switch (port.kind()) {
+        case StorageKind::Nvme:
+            static_cast<NvmeStorage*>(&port)->fast_read();
+            break;
+        default:
+            break;
+    }
+}
+
+// ================================
+// RTTI-based Core (comparison)
+// ================================
+
+inline void run_rtti(StoragePort& port) noexcept {
+    if (auto* nv = dynamic_cast<NvmeStorage*>(&port)) {
+        nv->fast_read();
+    }
+}
+
+// ================================
+// Benchmark Harness
+// ================================
+
+template<typename Fn>
+double benchmark(Fn&& fn, StoragePort& port, int iterations) {
+    auto start = std::chrono::high_resolution_clock::now();
+    for (int i = 0; i < iterations; ++i) {
+        fn(port);
+    }
+    auto end = std::chrono::high_resolution_clock::now();
+    return std::chrono::duration<double>(end - start).count();
+}
+
+int main() {
+    NvmeStorage nvme;
+    register_core_handlers();
+
+    const int iterations = 100000000;
+
+    double t_registry = benchmark(run, nvme, iterations);
+    double t_switch   = benchmark(run_switch, nvme, iterations);
+    double t_rtti     = benchmark(run_rtti, nvme, iterations);
+
+    std::cout << "Performance Comparison (100M iterations)\n";
+    std::cout << "Registry-based Core : " << t_registry << " s\n";
+    std::cout << "Switch-based Core   : " << t_switch   << " s\n";
+    std::cout << "RTTI/dynamic_cast   : " << t_rtti     << " s\n";
+
+    return 0;
+}
